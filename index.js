@@ -52,6 +52,13 @@ const compressionSchemes = [
     },
 ]
 
+const compressors = {
+    br: createBrotliCompress,
+    deflate: createDeflate,
+    gzip: createGzip,
+    zstd: createZstdCompress,
+};
+
 const numberFormatter = new Intl.NumberFormat('en-US');
 
 const PATH_PREFIX = process.env.PATH_PREFIX
@@ -161,21 +168,19 @@ const server = createServer(async (req, res) => {
     const compressParam = url.searchParams.get('compress') || '';
     const compress = compressParam.split(',').map(s => s.trim().toLowerCase()).filter(s => s.length > 0);
 
+    // Validate before opening any streams, so a rejected request doesn't
+    // leave the file (or a compressor) open.
+    const unknownScheme = compress.find(scheme => !Object.hasOwn(compressors, scheme));
+    if (unknownScheme !== undefined) {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'text/plain;charset=utf-8');
+        res.end(`Unknown compression scheme: ${unknownScheme}`);
+        return;
+    }
+
     let stream = bodyStream();
     for (const scheme of compress) {
-        if (scheme === 'br') {
-            stream = stream.pipe(createBrotliCompress());
-        } else if (scheme === 'deflate') {
-            stream = stream.pipe(createDeflate());
-        } else if (scheme === 'gzip') {
-            stream = stream.pipe(createGzip());
-        } else if (scheme === 'zstd') {
-            stream = stream.pipe(createZstdCompress());
-        } else {
-            res.statusCode = 400;
-            res.end(`Unknown compression scheme: ${scheme}`);
-            return;
-        }
+        stream = stream.pipe(compressors[scheme]());
     }
 
     res.statusCode = 200;
