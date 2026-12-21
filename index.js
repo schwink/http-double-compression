@@ -68,7 +68,18 @@ const PATH_PREFIX = process.env.PATH_PREFIX
 const server = createServer(async (req, res) => {
     console.log(`Received request for ${req.url}`);
 
-    const url = new URL(req.url, `http://${req.headers.host}`);
+    // Only the path and query are used, so parse against a fixed base rather
+    // than the client-supplied Host header. A malformed request-target can
+    // still fail to parse (e.g. "//[" is read as a host), and an exception
+    // here would crash the process.
+    let url;
+    try {
+        url = new URL(req.url, 'http://localhost');
+    } catch {
+        res.statusCode = 400;
+        res.end();
+        return;
+    }
 
     if (url.pathname === '/healthcheck') {
         res.statusCode = 200;
