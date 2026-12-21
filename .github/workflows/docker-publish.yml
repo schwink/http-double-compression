@@ -46,7 +46,91 @@ jobs:
           tags: |
             type=raw,value=main
 
-      # Build and push Docker image with Buildx
+      # Build an amd64 image into the local Docker daemon and test it before
+      # anything is pushed. If any check fails, the job stops and the
+      # previously published image stays in place.
+      #
+      # No layer cache from earlier runs: the point of rebuilding is to get the
+      # current node:24-alpine and packages, which cached layers would skip.
+      # The fresh layers are exported to a cache scoped to this run only, so
+      # the push step below reuses exactly the amd64 layers that were tested.
+      - name: Build image for testing
+        uses: docker/build-push-action@v5
+        with:
+          platforms: linux/amd64
+          load: true
+          tags: http-double-compression:test
+          no-cache: true
+          pull: true
+          cache-to: type=gha,mode=max,scope=hdc-${{ github.run_id }}
+
+      - name: Smoke test
+        run: |
+          # Same PATH_PREFIX as the deployment in schwink.net.
+          docker run -d --name hdc -p 8080:8080 \
+            -e PATH_PREFIX=http-double-compression http-double-compression:test
+          for i in $(seq 1 30); do
+            curl -sf -o /dev/null http://localhost:8080/healthcheck && break
+            sleep 1
+          done
+          B=http://localhost:8080/http-double-compression
+          fail() { echo "::error::$1"; exit 1; }
+
+          curl -sf http://localhost:8080/healthcheck | grep -q '"ok"' || fail "healthcheck"
+          curl -sf $B/ | grep -q "Content-Encoding Test" || fail "index page"
+
+          # Uncompressed and gzip-decoded bodies are the full lipsum.txt.
+          test "$(curl -sf $B/lipsum | wc -c)" -eq 100320 || fail "uncompressed length"
+          test "$(curl -sf --compressed "$B/lipsum?compress=gzip" | wc -c)" -eq 100320 || fail "gzip body"
+
+          # Each scheme, including zstd and the double encodings, sets the
+          # matching Content-Encoding.
+          for s in br deflate gzip zstd br,deflate br,gzip br,zstd; do
+            enc=$(curl -sf -D - -o /dev/null "$B/lipsum?compress=$s" | tr -d '\r' |
+                  awk -F': ' 'tolower($1)=="content-encoding" {print $2}')
+            test "$enc" = "${s//,/, }" || fail "compress=$s gave Content-Encoding '$enc'"
+          done
+
+          # Unknown schemes are a 400 and don't leak file handles.
+          for i in $(seq 1 10); do
+            for s in bogus br,bogus; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' "$B/lipsum?compress=$s")
+              test "$code" = 400 || fail "compress=$s gave $code"
+            done
+          done
+          sleep 1
+          leaked=$(docker exec hdc ls -l /proc/1/fd | grep -c lipsum || true)
+          test "$leaked" -eq 0 || fail "$leaked leaked file handles"
+
+          # Malformed Host / request-target don't crash the server.
+          curl -s -o /dev/null -H 'Host: [' $B/ || true
+          curl -s -o /dev/null --path-as-is 'http://localhost:8080//[' || true
+          sleep 1
+          curl -sf -o /dev/null http://localhost:8080/healthcheck || fail "server died on malformed request"
+
+          test "$(docker exec hdc id -u)" != 0 || fail "running as root"
+
+      - name: Show container logs
+        if: always()
+        run: docker logs hdc || true
+
+      # Fail on HIGH/CRITICAL vulnerabilities that have a fix available, i.e.
+      # ones a rebuild should have picked up. Unfixed CVEs are ignored, since
+      # failing on them would block every scheduled build until a fix ships,
+      # and rebuilding can't help with those anyway.
+      # Pinned to a commit SHA (v0.36.0) rather than a tag, following the
+      # March 2026 supply-chain attack on this action's release tags.
+      - name: Vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: http-double-compression:test
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      # Build both platforms and push. amd64 comes from this run's cache (the
+      # tested layers); arm64 is built fresh under QEMU and covered only by
+      # the amd64 test, since running it under emulation is slow and flaky.
       # https://github.com/docker/build-push-action
       - name: Build and push Docker image
         id: build-and-push
@@ -56,7 +140,5 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64,linux/arm64
-          # No layer cache: the point of rebuilding is to get the current
-          # node:24-alpine and packages, which cached layers would skip.
-          no-cache: true
           pull: true
+          cache-from: type=gha,scope=hdc-${{ github.run_id }}
