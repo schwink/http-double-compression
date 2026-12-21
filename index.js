@@ -61,6 +61,10 @@ const compressors = {
 
 const numberFormatter = new Intl.NumberFormat('en-US');
 
+function escapeHtml(s) {
+    return s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+}
+
 const PATH_PREFIX = process.env.PATH_PREFIX
     ? '/' + process.env.PATH_PREFIX.replace(/^\/+|\/+$/g, '')
     : '';
@@ -144,7 +148,7 @@ const server = createServer(async (req, res) => {
   <body>
 
   ${acceptEncodingHeader
-                ? `<pre>Accept-Encoding: ${acceptEncodingHeader}</pre>`
+                ? `<pre>Accept-Encoding: ${escapeHtml(acceptEncodingHeader)}</pre>`
                 : '<p>No <tt>Accept-Encoding</tt> header present</p>'
             }
 
